@@ -49,7 +49,8 @@ class SentLine(object):
         self.future: "Future[SentLine]" = Future()
 
     def __lt__(self, other: "SentLine") -> bool:
-        return self.priority < other.priority
+        # Equal-priority messages must preserve wire order (notably IRC art).
+        return (self.priority, self.id) < (other.priority, other.id)
 
 class ICapability(object):
     def available(self, capabilities: Iterable[str]) -> Optional[str]:

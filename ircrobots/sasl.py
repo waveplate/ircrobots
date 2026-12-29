@@ -180,7 +180,9 @@ class SASLContext(ServerContext):
 
             server_final = _b64db(line.params[0])
             verified     = scram.server_final(server_final)
-            #TODO PANIC if verified is false!
+            if not verified:
+                await self.server.send(build("AUTHENTICATE", ["*"]))
+                raise SASLError("SCRAM server signature verification failed")
             return "+"
         else:
             return ""

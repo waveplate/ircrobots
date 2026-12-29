@@ -20,4 +20,6 @@ class Whois(object):
     hostname: str = ""
     realname: str = ""
     account:  Optional[str] = None
+    away:     Optional[str] = None
+    host_info: Optional[str] = None
 

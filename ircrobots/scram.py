@@ -147,7 +147,7 @@ class SCRAMContext(object):
         server_key = self._hmac(self._salted_password, b"Server Key")
         server_signature = self._hmac(server_key, self._auth_message)
 
-        if server_signature == verifier:
+        if hmac.compare_digest(server_signature, verifier):
             self.state = SCRAMState.SUCCESS
             return True
         else:

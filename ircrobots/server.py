@@ -5,7 +5,6 @@ from typing      import (AsyncIterable, Awaitable, Deque, Dict, Iterable, List,
 from collections import deque
 from time        import monotonic
 
-import anyio
 from asyncio_rlock      import RLock
 from asyncio_throttle   import Throttler
 from async_timeout      import timeout as timeout_
@@ -62,6 +61,7 @@ class Server(IServer):
 
         self._sent_count:  int = 0
         self._send_queue: PriorityQueue[SentLine] = PriorityQueue()
+        self._pending_sends: Set[Future] = set()
         self.desired_caps: Set[ICapability] = set([])
 
         self._read_queue:    Deque[Line] = deque()
@@ -75,6 +75,9 @@ class Server(IServer):
 
         self._pending_who: Deque[str] = deque()
         self._alt_nicks:   List[str] = []
+        # wait_for reads from the connection. Keep a whole WHOIS exchange
+        # together so parallel callers cannot consume each other's numerics.
+        self._whois_lock = asyncio.Lock()
 
     def hostmask(self) -> str:
         hostmask = self.nickname
@@ -94,6 +97,8 @@ class Server(IServer):
 
         self.line_presend(line)
         sent_line = SentLine(self._sent_count, priority, line)
+        self._pending_sends.add(sent_line.future)
+        sent_line.future.add_done_callback(self._pending_sends.discard)
         self._sent_count += 1
 
         label = self.cap_available(CAP_LABEL)
@@ -133,6 +138,8 @@ class Server(IServer):
         self.params = params
         await self.handshake()
     async def disconnect(self):
+        for future in tuple(self._pending_sends):
+            future.cancel()
         if not self._writer is None:
             await self._writer.close()
             self._writer = None
@@ -171,7 +178,7 @@ class Server(IServer):
     # /to be overriden
 
     async def _on_read(self, line: Line, emit: Optional[Emit]):
-        if line.command == "PING":
+        if line.command == "PING" and not getattr(line, '_ping_answered', False):
             await self.send(build("PONG", line.params))
 
         elif line.command == RPL_ENDOFWHO:
@@ -289,10 +296,18 @@ class Server(IServer):
                 async with self._read_lwork:
                     read_aw = asyncio.create_task(self._read_line(PING_TIMEOUT))
                     wait_aw = asyncio.create_task(self._wait_for.wait())
-                    dones, notdones = await asyncio.wait(
-                        [read_aw, wait_aw],
-                        return_when=asyncio.FIRST_COMPLETED
-                    )
+                    try:
+                        dones, _ = await asyncio.wait(
+                            [read_aw, wait_aw],
+                            return_when=asyncio.FIRST_COMPLETED
+                        )
+                    finally:
+                        # Cancellation must not leave a second socket reader
+                        # running after a query or the server takes over.
+                        for task in (read_aw, wait_aw):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(read_aw, wait_aw, return_exceptions=True)
                     self._wait_for.clear()
 
                     for done in dones:
@@ -308,8 +323,6 @@ class Server(IServer):
                             else:
                                 await self.disconnect()
                                 raise ServerDisconnectedException()
-                    for notdone in notdones:
-                        notdone.cancel()
 
             else:
                 line, emit = self._process_queue.popleft()
@@ -333,8 +346,13 @@ class Server(IServer):
                 async with timeout_(timeout):
                     while True:
                         line = await self._read_line(timeout)
+                        if line is None:
+                            raise asyncio.TimeoutError()
                         if line:
                             self._ping_sent = False
+                            if line.command == 'PING':
+                                await self.send(build('PONG', line.params))
+                                line._ping_answered = True
                             emit = self.parse_tokens(line)
                             self._process_queue.append((line, emit))
                             if response_obj.match(self, line):
@@ -365,7 +383,8 @@ class Server(IServer):
             for line in lines:
                 await self._on_send_line(line.line)
                 await self.line_send(line.line)
-                line.future.set_result(line)
+                if not line.future.done():
+                    line.future.set_result(line)
 
     # CAP-related
     def cap_agreed(self, capability: ICapability) -> bool:
@@ -496,14 +515,15 @@ class Server(IServer):
 
     def send_whois(self,
             target: str,
-            remote: bool=False
+            remote: bool=False,
+            timeout: float=WAIT_TIMEOUT
             ) -> Awaitable[Optional[Whois]]:
         args = [target]
         if remote:
             args.append(target)
 
-        fut = self.send(build("WHOIS", args))
         async def _assure() -> Optional[Whois]:
+            fut = self.send(build("WHOIS", args))
             folded = self.casefold(target)
             params = [ANY, Folded(folded)]
 
@@ -520,8 +540,9 @@ class Server(IServer):
                     RPL_WHOISHOST,
                     RPL_WHOISACCOUNT,
                     RPL_WHOISSECURE,
+                    RPL_AWAY,
                     RPL_ENDOFWHOIS
-                ], params), fut)
+                ], params), fut, timeout=timeout)
                 if   line.command in [ERR_NOSUCHNICK, ERR_NOSUCHSERVER]:
                     return None
                 elif line.command == RPL_WHOISUSER:
@@ -531,11 +552,24 @@ class Server(IServer):
                     obj.hostname = host
                     obj.realname = real
                 elif line.command == RPL_WHOISIDLE:
-                    idle, signon, _ = line.params[2:]
-                    obj.idle   = int(idle)
-                    obj.signon = int(signon)
+                    obj.idle = int(line.params[2])
+                    # Signon time is a common extension to RFC 1459's idle
+                    # reply, rather than a mandatory WHOIS parameter.
+                    if len(line.params) > 4 and line.params[3].isdigit():
+                        obj.signon = int(line.params[3])
                 elif line.command == RPL_WHOISACCOUNT:
                     obj.account = line.params[2]
+                elif line.command == RPL_WHOISSERVER:
+                    obj.server = line.params[2]
+                    obj.server_info = line.params[3]
+                elif line.command == RPL_WHOISOPERATOR:
+                    obj.operator = True
+                elif line.command == RPL_WHOISSECURE:
+                    obj.secure = True
+                elif line.command == RPL_WHOISHOST:
+                    obj.host_info = line.params[2]
+                elif line.command == RPL_AWAY:
+                    obj.away = line.params[2]
                 elif line.command == RPL_WHOISCHANNELS:
                     channels = list(filter(bool, line.params[2].split(" ")))
                     if obj.channels is None:
@@ -559,4 +593,12 @@ class Server(IServer):
                         obj.channels.append(channel_user)
                 elif line.command == RPL_ENDOFWHOIS:
                     return obj
-        return MaybeAwait(_assure)
+
+        async def _serialized() -> Optional[Whois]:
+            # Bound the entire exchange, including time waiting for another
+            # query, rather than restarting the timeout for every numeric.
+            async with asyncio.timeout(timeout):
+                async with self._whois_lock:
+                    return await _assure()
+
+        return MaybeAwait(_serialized)

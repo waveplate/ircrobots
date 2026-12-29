@@ -1,5 +1,4 @@
 import asyncio, traceback
-import anyio
 from typing import Dict
 
 from ircstates.server import ServerDisconnectedException
@@ -50,16 +49,16 @@ class Bot(IBot):
 
     async def _run_server(self, server: Server):
         try:
-            async with anyio.create_task_group() as tg:
-                await tg.spawn(server._read_lines)
-                await tg.spawn(server._send_lines)
-        except ServerDisconnectedException:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(server._read_lines())
+                tg.create_task(server._send_lines())
+        except* (ServerDisconnectedException, OSError):
             server.disconnected = True
 
         await self.disconnected(server)
 
     async def run(self):
-        async with anyio.create_task_group() as tg:
-            while not tg.cancel_scope.cancel_called:
+        async with asyncio.TaskGroup() as tg:
+            while True:
                 server = await self._server_queue.get()
-                await tg.spawn(self._run_server, server)
+                tg.create_task(self._run_server(server))
